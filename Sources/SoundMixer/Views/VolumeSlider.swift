@@ -15,7 +15,7 @@ struct VolumeSlider: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let travel = max(width - height, 1)
-            let fraction = value / 100
+            let fraction = CGFloat(value / 100)
             let knobX = travel * fraction
 
             ZStack(alignment: .leading) {
@@ -29,7 +29,7 @@ struct VolumeSlider: View {
                 // Live level, never wider than the volume itself.
                 Rectangle()
                     .fill(Color.accentColor.opacity(isMuted ? 0 : 0.9))
-                    .frame(width: (knobX + height / 2) * min(level / max(fraction, 0.0001), 1))
+                    .frame(width: (knobX + height / 2) * min(CGFloat(level) / max(fraction, 0.0001), 1))
                     .animation(.linear(duration: 1.0 / 30), value: level)
 
                 Circle()
@@ -44,7 +44,7 @@ struct VolumeSlider: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
                         let position = (drag.location.x - height / 2) / travel
-                        onChange(min(max(position, 0), 1) * 100)
+                        onChange(Double(min(max(position, 0), 1)) * 100)
                     }
             )
         }
