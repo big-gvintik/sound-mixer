@@ -7,6 +7,7 @@ A small macOS menu bar mixer, similar to EarTrumpet on Windows. It sets the volu
 - Volume goes from 0 to 100, where 100 is the volume the output device is set to.
 - Click an app's icon to mute it completely. Click again to unmute.
 - Send any app to a different output device with the speaker menu in its row.
+- Volume, mute and output choices are saved per app and restored after restarts and updates.
 - When you open it from the menu bar, it checks GitHub Releases and offers to update itself.
 
 Requires **macOS 14.4 or later** on Apple Silicon.
