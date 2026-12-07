@@ -30,9 +30,30 @@ final class Updater {
 
     private(set) var available: Release?
     private(set) var state: State = .idle
+    /// Set when the relaunch script couldn't swap in the new version and reopened the old one.
+    private(set) var lastInstallFailed = CommandLine.arguments.contains(installFailedFlag)
 
     @ObservationIgnored private var lastCheck: Date?
     @ObservationIgnored private var dismissedVersion: String?
+
+    private static let installFailedFlag = "--update-install-failed"
+
+    init() {
+        Self.removeLeftoverStagingFolders()
+    }
+
+    func dismissInstallFailure() {
+        lastInstallFailed = false
+    }
+
+    /// Staging folders survive if the app quits or crashes mid-update; remove them at launch.
+    private static func removeLeftoverStagingFolders() {
+        let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let items = (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        for item in items where item.lastPathComponent.hasPrefix(".SoundMixerUpdate-") {
+            try? FileManager.default.removeItem(at: item)
+        }
+    }
 
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
@@ -207,11 +228,12 @@ final class Updater {
         let script = """
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
         backup="$3.old-$$"
+        installed=0
         if mv "$3" "$backup"; then
-          if mv "$2" "$3"; then rm -rf "$backup"; else mv "$backup" "$3"; fi
+          if mv "$2" "$3"; then rm -rf "$backup"; installed=1; else mv "$backup" "$3"; fi
         fi
         rm -rf "$4"
-        open "$3"
+        if [ "$installed" = 1 ]; then open "$3"; else open "$3" --args \(installFailedFlag); fi
         """
         let relauncher = Process()
         relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
