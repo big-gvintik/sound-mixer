@@ -51,7 +51,7 @@ final class AudioController {
     @ObservationIgnored private var outputUID: String?
     @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var identities: [pid_t: AppResolver.Identity] = [:]
-    @ObservationIgnored private var remembered: [String: (volume: Double, muted: Bool, outputUID: String?)] = [:]
+    @ObservationIgnored private var settings = AppSettingsStore()
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var isAsleep = false
@@ -154,7 +154,7 @@ final class AudioController {
 
     private func apply(_ app: AudioApp) {
         app.control.gain = app.gain
-        remembered[app.id] = (app.volume, app.isMuted, app.outputUID)
+        settings.save(AppSettings(volume: app.volume, isMuted: app.isMuted, outputUID: app.outputUID), for: app.id)
         reconcileTap(app)
     }
 
@@ -192,12 +192,14 @@ final class AudioController {
             // An app appears once it plays sound and stays while it is running.
             if let app = existing[id] {
                 next.append(app)
-            } else if group.active {
-                let saved = remembered[id]
+            } else if group.active || settings[id] != nil {
+                // Apps with saved settings are listed (and tapped) as soon as they open an audio
+                // connection, so a muted or turned-down app is never heard at full volume first.
+                let saved = settings[id]
                 next.append(AudioApp(
                     identity: group.identity,
                     volume: saved?.volume ?? 100,
-                    isMuted: saved?.muted ?? false,
+                    isMuted: saved?.isMuted ?? false,
                     outputUID: saved?.outputUID
                 ))
             } else {
