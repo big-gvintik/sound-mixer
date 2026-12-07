@@ -96,8 +96,8 @@ final class AudioController {
         }
     }
 
+    /// After wake: taps were dropped before sleep, so re-read the output and rebuild them.
     private func rebuildTaps() {
-        apps.forEach { $0.tap = nil }
         outputUID = nil
         refresh()
     }
@@ -166,10 +166,9 @@ final class AudioController {
         if devices != outputDevices {
             outputDevices = devices
         }
-        if uid != outputUID {
-            outputUID = uid
-            apps.forEach { $0.tap = nil }
-        }
+        // Taps on the old device are swapped out by reconcileTap (new one first), so a muted
+        // app never plays unattenuated while the output changes.
+        outputUID = uid
 
         var groups: [String: (identity: AppResolver.Identity, processes: [AudioObjectID], active: Bool)] = [:]
         var livePIDs = Set<pid_t>()
@@ -239,14 +238,17 @@ final class AudioController {
            Date().timeIntervalSince(failure.date) < Self.tapRetryInterval {
             return
         }
-        // Build the replacement before dropping the old tap, so a muted app never
-        // briefly plays at full volume while its tap is being rebuilt.
+        // Build the replacement before dropping the old tap, so a muted app never briefly plays
+        // at full volume; silence the old playthrough meanwhile so the app isn't heard twice.
+        let previous = app.tap
+        if previous?.mode == .playthrough { previous?.silence() }
         do {
             app.tap = try ProcessTap(processes: app.processes, outputUID: target, mode: wanted, control: app.control)
             app.lastTapFailure = nil
             tapError = nil
         } catch {
             app.lastTapFailure = (key, Date())
+            previous?.resume()
             // A tap of the same mode still covers the processes it was built for, which beats
             // dropping it (that would unmute them); a tap of another mode is wrong, so drop it.
             if app.tap?.mode != wanted {
