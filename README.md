@@ -42,7 +42,7 @@ To regenerate the icon, run `swift scripts/make-icon.swift`.
 
 ## Releases
 
-Pushing a tag like `v0.2.0` runs `.github/workflows/release.yml`. It builds the app on an Apple Silicon runner and publishes a GitHub release with a `.dmg` (for people) and a `.zip` (used by the in-app updater).
+Pushing a tag like `v0.2.0` runs `.github/workflows/release.yml`. The `.zip` is signed with Ed25519 (`scripts/update-signing.swift`, private key in the `UPDATE_SIGNING_KEY` secret), and the app refuses updates whose signature does not match its embedded public key. It builds the app on an Apple Silicon runner and publishes a GitHub release with a `.dmg` (for people) and a `.zip` (used by the in-app updater).
 
 ## Contributing
 

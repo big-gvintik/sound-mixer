@@ -9,7 +9,7 @@ final class Updater {
     struct Release: Equatable, Sendable {
         let version: String
         let archiveURL: URL
-        let checksumURL: URL
+        let signatureURL: URL
         let pageURL: URL
     }
 
@@ -22,6 +22,11 @@ final class Updater {
     static let repository = "big-gvintik/sound-mixer"
     private static let checkInterval: TimeInterval = 60 * 60
     private static let downloadPrefix = "https://github.com/\(repository)/releases/download/"
+    private nonisolated static let maxArchiveBytes = 200 * 1024 * 1024
+
+    /// Ed25519 public key for update archives (see scripts/update-signing.swift).
+    /// The release workflow signs SHA-256(zip) with the matching private key (UPDATE_SIGNING_KEY secret).
+    nonisolated static let updatePublicKey = "5fGfFeXyJN3f8up1DevfRcbzPs+keRWJ/4VJ0g8adu8="
 
     private(set) var available: Release?
     private(set) var state: State = .idle
@@ -105,10 +110,10 @@ final class Updater {
         guard Self.isVersion(version, newerThan: Self.currentVersion),
               version != dismissedVersion,
               let archive = asset(archiveName),
-              let checksum = asset(archiveName + ".sha256")
+              let signature = asset(archiveName + ".sig")
         else { return }
 
-        available = Release(version: version, archiveURL: archive, checksumURL: checksum, pageURL: release.html_url)
+        available = Release(version: version, archiveURL: archive, signatureURL: signature, pageURL: release.html_url)
     }
 
     static func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
@@ -129,28 +134,37 @@ final class Updater {
         init(_ message: String) { errorDescription = message }
     }
 
-    /// Downloads the archive, checks its SHA-256 and code signature, and unpacks it next to the
-    /// installed app (same volume, so the final swap is a cheap rename). Runs off the main actor.
+    /// Streams the archive to disk next to the installed app (same volume, so the final swap is a
+    /// cheap rename), checks its Ed25519 signature and code signature, and unpacks it.
+    /// Runs off the main actor.
     private nonisolated static func downloadAndVerify(_ release: Release, replacing bundleURL: URL) async throws -> URL {
-        let checksumText = try await fetch(release.checksumURL, maxBytes: 4096)
-        guard let expected = String(decoding: checksumText, as: UTF8.self)
-            .split(whereSeparator: \.isWhitespace).first.map({ $0.lowercased() }),
-            expected.count == 64
-        else { throw UpdateError("The update has no valid checksum") }
+        var signatureText = Data()
+        _ = try await stream(release.signatureURL, maxBytes: 1024) { signatureText.append($0) }
+        guard let signature = Data(base64Encoded: String(decoding: signatureText, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)),
+              let keyData = Data(base64Encoded: updatePublicKey),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData)
+        else { throw UpdateError("The update has no valid signature") }
 
-        let archive = try await fetch(release.archiveURL, maxBytes: 200 * 1024 * 1024)
-        let actual = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
-        guard actual == expected else { throw UpdateError("The update failed its checksum") }
-
-        let parent = bundleURL.deletingLastPathComponent()
-        let workDir = parent.appendingPathComponent(".SoundMixerUpdate-\(UUID().uuidString)")
         let fileManager = FileManager.default
+        let workDir = bundleURL.deletingLastPathComponent()
+            .appendingPathComponent(".SoundMixerUpdate-\(UUID().uuidString)")
         try fileManager.createDirectory(at: workDir, withIntermediateDirectories: true)
         do {
             let zip = workDir.appendingPathComponent("update.zip")
-            try archive.write(to: zip)
-            try run("/usr/bin/ditto", ["-x", "-k", zip.path, workDir.path])
+            fileManager.createFile(atPath: zip.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: zip)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            try await stream(release.archiveURL, maxBytes: maxArchiveBytes) { chunk in
+                hasher.update(data: chunk)
+                try handle.write(contentsOf: chunk)
+            }
+            guard publicKey.isValidSignature(signature, for: Data(hasher.finalize())) else {
+                throw UpdateError("The update's signature is invalid")
+            }
 
+            try run("/usr/bin/ditto", ["-x", "-k", zip.path, workDir.path])
             guard let newApp = try fileManager.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
                 .first(where: { $0.pathExtension == "app" })
             else { throw UpdateError("The update archive has no app inside") }
@@ -165,12 +179,32 @@ final class Updater {
         }
     }
 
-    private nonisolated static func fetch(_ url: URL, maxBytes: Int) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, data.count <= maxBytes else {
+    /// Downloads `url` in 64 KB chunks, failing as soon as the body exceeds `maxBytes`,
+    /// so nothing larger than one chunk is ever held in memory.
+    private nonisolated static func stream(
+        _ url: URL,
+        maxBytes: Int,
+        _ consume: (Data) throws -> Void
+    ) async throws {
+        let (bytes, response) = try await URLSession.shared.bytes(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.expectedContentLength <= maxBytes else {
             throw UpdateError("Couldn't download the update")
         }
-        return data
+        let chunkSize = 64 * 1024
+        var chunk = Data(capacity: chunkSize)
+        var total = 0
+        for try await byte in bytes {
+            chunk.append(byte)
+            if chunk.count == chunkSize {
+                total += chunk.count
+                guard total <= maxBytes else { throw UpdateError("The update is too large") }
+                try consume(chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        total += chunk.count
+        guard total > 0, total <= maxBytes else { throw UpdateError("Couldn't download the update") }
+        if !chunk.isEmpty { try consume(chunk) }
     }
 
     /// Waits for this process to quit, swaps the bundles (keeping the old one until the new one

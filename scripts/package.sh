@@ -8,8 +8,6 @@ APP="dist/Sound Mixer.app"
 NAME="SoundMixer-$VERSION-macos-arm64"
 
 ditto -c -k --keepParent "$APP" "dist/$NAME.zip"
-# The in-app updater refuses archives whose SHA-256 does not match this file.
-(cd dist && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256")
 
 STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
