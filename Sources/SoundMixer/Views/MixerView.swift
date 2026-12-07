@@ -98,20 +98,60 @@ private struct AppRow: View {
             .accessibilityLabel(app.isMuted ? "Unmute \(app.name)" : "Mute \(app.name)")
 
             VStack(alignment: .leading, spacing: 5) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(app.name)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                    Spacer()
+                    if audio.routedUID(for: app) != nil {
+                        Text(audio.outputName(for: app))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
                     Text(app.isMuted ? "Muted" : "\(Int(app.volume))%")
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
+                    OutputPicker(app: app, audio: audio)
                 }
                 VolumeSlider(value: app.volume, level: app.level, isMuted: app.isMuted) {
                     audio.setVolume($0, for: app)
                 }
             }
         }
+    }
+}
+
+/// Per-app output device menu. "System Output" follows whatever macOS is set to.
+private struct OutputPicker: View {
+    let app: AudioApp
+    let audio: AudioController
+
+    var body: some View {
+        let routed = audio.routedUID(for: app) != nil
+        Menu {
+            Picker("Output", selection: Binding(
+                get: { app.outputUID ?? "" },
+                set: { audio.setOutput($0.isEmpty ? nil : $0, for: app) }
+            )) {
+                Text("System Output (\(audio.outputName))").tag("")
+                Divider()
+                ForEach(audio.outputDevices) { device in
+                    Text(device.name).tag(device.id)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Image(systemName: routed ? "hifispeaker.fill" : "hifispeaker")
+                .font(.system(size: 11))
+                .foregroundStyle(routed ? Color.accentColor : Color.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Output for \(app.name): \(audio.outputName(for: app))")
+        .accessibilityLabel("Output device for \(app.name)")
     }
 }
 

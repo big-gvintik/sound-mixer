@@ -67,6 +67,32 @@ enum AudioSystem {
         device.readString(kAudioObjectPropertyName)
     }
 
+    struct OutputDevice: Identifiable, Hashable {
+        let id: String // device UID
+        let name: String
+    }
+
+    /// Devices that can play sound, excluding the private aggregate devices this app creates.
+    static var outputDevices: [OutputDevice] {
+        AudioObjectID.system.readObjectList(kAudioHardwarePropertyDevices).compactMap { device in
+            guard hasOutputStreams(device),
+                  let uid = deviceUID(device), !uid.hasPrefix(ProcessTap.aggregateUIDPrefix),
+                  let name = deviceName(device)
+            else { return nil }
+            return OutputDevice(id: uid, name: name)
+        }
+    }
+
+    private static func hasOutputStreams(_ device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr && size > 0
+    }
+
     /// Core Audio process objects for every process that has opened an audio connection.
     static var processObjects: [AudioObjectID] {
         AudioObjectID.system.readObjectList(kAudioHardwarePropertyProcessObjectList)
