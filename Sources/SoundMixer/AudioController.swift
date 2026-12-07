@@ -17,6 +17,8 @@ final class AudioApp: Identifiable {
 
     @ObservationIgnored var processes: [AudioObjectID] = []
     @ObservationIgnored var tap: ProcessTap?
+    /// Inputs of the last tap that failed to start, so it isn't retried every second.
+    @ObservationIgnored var failedTapKey: String?
     @ObservationIgnored let control: TapControl
 
     init(identity: AppResolver.Identity, volume: Double, isMuted: Bool) {
@@ -195,11 +197,16 @@ final class AudioController {
         if let tap = app.tap, tap.mode == wanted, tap.processes == app.processes, tap.outputUID == outputUID {
             return
         }
-        app.tap = nil
+        let key = "\(wanted)|\(app.processes)|\(outputUID)"
+        guard key != app.failedTapKey else { return }
+        // Build the replacement before dropping the old tap, so a muted app never
+        // briefly plays at full volume while its tap is being rebuilt.
         do {
             app.tap = try ProcessTap(processes: app.processes, outputUID: outputUID, mode: wanted, control: app.control)
+            app.failedTapKey = nil
             tapError = nil
         } catch {
+            app.failedTapKey = key
             tapError = String(describing: error)
         }
     }

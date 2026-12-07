@@ -141,9 +141,15 @@ final class ProcessTap {
         }
         control.recordPeak(peak * gain)
 
-        guard playthrough, inputChannels > 0 else { return }
+        guard playthrough else { return }
 
+        // Start from silence so missing input or short buffers never replay stale samples.
         let outputs = UnsafeMutableAudioBufferListPointer(output)
+        for buffer in outputs {
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+        }
+        guard inputChannels > 0 else { return }
+
         var outputChannel = 0
         for outBuffer in outputs {
             guard let outData = outBuffer.mData else { continue }
