@@ -44,6 +44,10 @@ final class ProcessTap {
     let outputUID: String
     let control: TapControl
 
+    /// Per-tap output switch (shared `control` is per-app): lets an outgoing tap go silent
+    /// while its replacement starts, so the two never play the app at the same time.
+    private let mix = TapControl(gain: 1)
+
     private var tapID = AudioObjectID.unknown
     private var aggregateID = AudioObjectID.unknown
     private var ioProcID: AudioDeviceIOProcID?
@@ -62,6 +66,10 @@ final class ProcessTap {
     }
 
     deinit { stop() }
+
+    /// Outputs silence (the app stays muted by the tap) until `resume()`.
+    func silence() { mix.gain = 0 }
+    func resume() { mix.gain = 1 }
 
     private func start() throws {
         let description = CATapDescription(stereoMixdownOfProcesses: processes)
@@ -91,12 +99,13 @@ final class ProcessTap {
         )
 
         let control = control
+        let mix = mix
         let playthrough = mode == .playthrough
         try check(
             // A nil queue runs the block directly on the HAL's real-time IO thread; render() is
             // allocation- and lock-free, and a GCD hop would add latency and risk dropouts.
             AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { _, input, _, output, _ in
-                ProcessTap.render(input: input, output: output, control: control, playthrough: playthrough)
+                ProcessTap.render(input: input, output: output, control: control, mix: mix, playthrough: playthrough)
             },
             "Creating IO proc"
         )
@@ -125,10 +134,11 @@ final class ProcessTap {
         input: UnsafePointer<AudioBufferList>,
         output: UnsafeMutablePointer<AudioBufferList>,
         control: TapControl,
+        mix: TapControl,
         playthrough: Bool
     ) {
         let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        let gain = control.gain
+        let gain = control.gain * mix.gain
 
         var peak: Float = 0
         var inputChannels = 0

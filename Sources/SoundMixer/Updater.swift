@@ -68,7 +68,12 @@ final class Updater {
                     throw UpdateError("Opened the download page instead")
                 }
                 let staged = try await Self.downloadAndVerify(release, replacing: bundleURL)
-                try Self.relaunch(installing: staged, over: bundleURL)
+                do {
+                    try Self.relaunch(installing: staged, over: bundleURL)
+                } catch {
+                    try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+                    throw error
+                }
                 NSApp.terminate(nil)
             } catch {
                 state = .failed(error.localizedDescription)
@@ -117,8 +122,14 @@ final class Updater {
     }
 
     static func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
-        let a = lhs.split(separator: ".").map { Int($0) ?? 0 }
-        let b = rhs.split(separator: ".").map { Int($0) ?? 0 }
+        // Compare the numeric core only ("1.2.3-beta" -> 1.2.3); prereleases are skipped earlier.
+        func parts(_ version: String) -> [Int] {
+            version.split(separator: "-").first.map { core in
+                core.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+            } ?? []
+        }
+        let a = parts(lhs)
+        let b = parts(rhs)
         for i in 0..<max(a.count, b.count) {
             let x = i < a.count ? a[i] : 0
             let y = i < b.count ? b[i] : 0
