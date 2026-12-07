@@ -134,44 +134,45 @@ final class Updater {
         init(_ message: String) { errorDescription = message }
     }
 
-    /// Streams the archive to disk next to the installed app (same volume, so the final swap is a
-    /// cheap rename), checks its Ed25519 signature and code signature, and unpacks it.
+    /// What the release workflow signs: the version and the archive's SHA-256, so an older signed
+    /// archive can't be replayed as a newer release. Must match scripts/update-signing.swift.
+    nonisolated static func signedMessage(version: String, digest: Data) -> Data {
+        Data("SoundMixer \(version)\n".utf8) + digest
+    }
+
+    /// Downloads the archive next to the installed app (same volume, so the final swap is a cheap
+    /// rename), checks its Ed25519 signature, code signature, bundle ID and version, and unpacks it.
     /// Runs off the main actor.
     private nonisolated static func downloadAndVerify(_ release: Release, replacing bundleURL: URL) async throws -> URL {
-        var signatureText = Data()
-        _ = try await stream(release.signatureURL, maxBytes: 1024) { signatureText.append($0) }
-        guard let signature = Data(base64Encoded: String(decoding: signatureText, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)),
-              let keyData = Data(base64Encoded: updatePublicKey),
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData)
-        else { throw UpdateError("The update has no valid signature") }
-
         let fileManager = FileManager.default
         let workDir = bundleURL.deletingLastPathComponent()
             .appendingPathComponent(".SoundMixerUpdate-\(UUID().uuidString)")
         try fileManager.createDirectory(at: workDir, withIntermediateDirectories: true)
         do {
+            let signatureFile = workDir.appendingPathComponent("update.sig")
+            try await CappedDownload.fetch(release.signatureURL, to: signatureFile, maxBytes: 1024)
+            guard let signatureText = try? String(contentsOf: signatureFile, encoding: .utf8),
+                  let signature = Data(base64Encoded: signatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let keyData = Data(base64Encoded: updatePublicKey),
+                  let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData)
+            else { throw UpdateError("The update has no valid signature") }
+
             let zip = workDir.appendingPathComponent("update.zip")
-            fileManager.createFile(atPath: zip.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: zip)
-            defer { try? handle.close() }
-            var hasher = SHA256()
-            try await stream(release.archiveURL, maxBytes: maxArchiveBytes) { chunk in
-                hasher.update(data: chunk)
-                try handle.write(contentsOf: chunk)
-            }
-            guard publicKey.isValidSignature(signature, for: Data(hasher.finalize())) else {
+            try await CappedDownload.fetch(release.archiveURL, to: zip, maxBytes: maxArchiveBytes)
+            let digest = try sha256(of: zip)
+            guard publicKey.isValidSignature(signature, for: signedMessage(version: release.version, digest: digest)) else {
                 throw UpdateError("The update's signature is invalid")
             }
 
-            try run("/usr/bin/ditto", ["-x", "-k", zip.path, workDir.path])
+            try await run("/usr/bin/ditto", ["-x", "-k", zip.path, workDir.path])
             guard let newApp = try fileManager.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
                 .first(where: { $0.pathExtension == "app" })
             else { throw UpdateError("The update archive has no app inside") }
-            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
-            guard Bundle(url: newApp)?.bundleIdentifier == Bundle.main.bundleIdentifier else {
-                throw UpdateError("The update is a different app")
-            }
+            try await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
+            let bundle = Bundle(url: newApp)
+            guard bundle?.bundleIdentifier == Bundle.main.bundleIdentifier,
+                  bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.version
+            else { throw UpdateError("The update doesn't match the release") }
             return newApp
         } catch {
             try? fileManager.removeItem(at: workDir)
@@ -179,32 +180,14 @@ final class Updater {
         }
     }
 
-    /// Downloads `url` in 64 KB chunks, failing as soon as the body exceeds `maxBytes`,
-    /// so nothing larger than one chunk is ever held in memory.
-    private nonisolated static func stream(
-        _ url: URL,
-        maxBytes: Int,
-        _ consume: (Data) throws -> Void
-    ) async throws {
-        let (bytes, response) = try await URLSession.shared.bytes(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, response.expectedContentLength <= maxBytes else {
-            throw UpdateError("Couldn't download the update")
+    private nonisolated static func sha256(of file: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
         }
-        let chunkSize = 64 * 1024
-        var chunk = Data(capacity: chunkSize)
-        var total = 0
-        for try await byte in bytes {
-            chunk.append(byte)
-            if chunk.count == chunkSize {
-                total += chunk.count
-                guard total <= maxBytes else { throw UpdateError("The update is too large") }
-                try consume(chunk)
-                chunk.removeAll(keepingCapacity: true)
-            }
-        }
-        total += chunk.count
-        guard total > 0, total <= maxBytes else { throw UpdateError("Couldn't download the update") }
-        if !chunk.isEmpty { try consume(chunk) }
+        return Data(hasher.finalize())
     }
 
     /// Waits for this process to quit, swaps the bundles (keeping the old one until the new one
@@ -228,16 +211,82 @@ final class Updater {
         try relauncher.run()
     }
 
-    private nonisolated static func run(_ tool: String, _ arguments: [String]) throws {
+    /// Runs a tool without blocking a thread while it works.
+    private nonisolated static func run(_ tool: String, _ arguments: [String]) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw UpdateError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (\(process.terminationStatus))")
+        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(throwing: error)
+            }
         }
+        guard status == 0 else {
+            throw UpdateError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (\(status))")
+        }
+    }
+}
+
+/// Downloads a file straight to disk, cancelling as soon as it grows past `maxBytes`.
+private final class CappedDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private struct Failure: LocalizedError {
+        let errorDescription: String?
+    }
+
+    private let destination: URL
+    private let maxBytes: Int64
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var failure: Error?
+
+    private init(destination: URL, maxBytes: Int) {
+        self.destination = destination
+        self.maxBytes = Int64(maxBytes)
+    }
+
+    static func fetch(_ url: URL, to destination: URL, maxBytes: Int) async throws {
+        let download = CappedDownload(destination: destination, maxBytes: maxBytes)
+        let session = URLSession(configuration: .ephemeral, delegate: download, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            download.continuation = continuation
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > maxBytes || totalBytesExpectedToWrite > maxBytes {
+            failure = Failure(errorDescription: "The update is too large")
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let size = (try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200, size > 0, size <= maxBytes else {
+            failure = Failure(errorDescription: "Couldn't download the update")
+            return
+        }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: location, to: destination)
+        } catch {
+            failure = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = failure ?? error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+        continuation = nil
     }
 }

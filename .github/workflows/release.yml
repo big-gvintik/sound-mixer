@@ -27,7 +27,7 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           ZIP="dist/SoundMixer-$VERSION-macos-arm64.zip"
-          swift scripts/update-signing.swift sign "$ZIP" > "$ZIP.sig"
+          swift scripts/update-signing.swift sign "$ZIP" "$VERSION" > "$ZIP.sig"
 
       - name: Publish GitHub release
         env:
