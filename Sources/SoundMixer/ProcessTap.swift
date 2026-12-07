@@ -50,7 +50,6 @@ final class ProcessTap {
     private var tapID = AudioObjectID.unknown
     private var aggregateID = AudioObjectID.unknown
     private var ioProcID: AudioDeviceIOProcID?
-    private let queue = DispatchQueue(label: "SoundMixer.tap", qos: .userInteractive)
 
     init(processes: [AudioObjectID], outputUID: String, mode: Mode, control: TapControl) throws {
         self.processes = processes
@@ -97,7 +96,9 @@ final class ProcessTap {
         let control = control
         let playthrough = mode == .playthrough
         try check(
-            AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, queue) { _, input, _, output, _ in
+            // A nil queue runs the block directly on the HAL's real-time IO thread; render() is
+            // allocation- and lock-free, and a GCD hop would add latency and risk dropouts.
+            AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { _, input, _, output, _ in
                 ProcessTap.render(input: input, output: output, control: control, playthrough: playthrough)
             },
             "Creating IO proc"

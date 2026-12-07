@@ -19,8 +19,9 @@ final class AudioApp: Identifiable {
 
     @ObservationIgnored var processes: [AudioObjectID] = []
     @ObservationIgnored var tap: ProcessTap?
-    /// Inputs of the last tap that failed to start, so it isn't retried every second.
-    @ObservationIgnored var failedTapKey: String?
+    /// Inputs and time of the last tap that failed to start, so it is retried with a backoff
+    /// instead of every second.
+    @ObservationIgnored var lastTapFailure: (key: String, date: Date)?
     @ObservationIgnored let control: TapControl
 
     init(identity: AppResolver.Identity, volume: Double, isMuted: Bool, outputUID: String?) {
@@ -54,6 +55,7 @@ final class AudioController {
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var isAsleep = false
+    private static let tapRetryInterval: TimeInterval = 5
 
     init() {
         refresh()
@@ -233,15 +235,23 @@ final class AudioController {
             return
         }
         let key = "\(wanted)|\(app.processes)|\(target)"
-        guard key != app.failedTapKey else { return }
+        if let failure = app.lastTapFailure, failure.key == key,
+           Date().timeIntervalSince(failure.date) < Self.tapRetryInterval {
+            return
+        }
         // Build the replacement before dropping the old tap, so a muted app never
         // briefly plays at full volume while its tap is being rebuilt.
         do {
             app.tap = try ProcessTap(processes: app.processes, outputUID: target, mode: wanted, control: app.control)
-            app.failedTapKey = nil
+            app.lastTapFailure = nil
             tapError = nil
         } catch {
-            app.failedTapKey = key
+            app.lastTapFailure = (key, Date())
+            // A tap of the same mode still covers the processes it was built for, which beats
+            // dropping it (that would unmute them); a tap of another mode is wrong, so drop it.
+            if app.tap?.mode != wanted {
+                app.tap = nil
+            }
             tapError = String(describing: error)
         }
     }
