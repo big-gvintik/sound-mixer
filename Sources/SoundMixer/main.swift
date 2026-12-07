@@ -7,6 +7,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusBar = StatusBarController()
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Quit and update-relaunch both go through terminate, so batched settings are never lost.
+        statusBar?.saveSettings()
+    }
 }
 
 MainActor.assumeIsolated {

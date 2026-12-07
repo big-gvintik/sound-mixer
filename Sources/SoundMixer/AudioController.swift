@@ -52,6 +52,7 @@ final class AudioController {
     @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var identities: [pid_t: AppResolver.Identity] = [:]
     @ObservationIgnored private var settings = AppSettingsStore()
+    @ObservationIgnored private var pendingSave: DispatchWorkItem?
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var isAsleep = false
@@ -154,8 +155,26 @@ final class AudioController {
 
     private func apply(_ app: AudioApp) {
         app.control.gain = app.gain
-        settings.save(AppSettings(volume: app.volume, isMuted: app.isMuted, outputUID: app.outputUID), for: app.id)
+        if settings.update(AppSettings(volume: app.volume, isMuted: app.isMuted, outputUID: app.outputUID), for: app.id) {
+            scheduleSave()
+        }
         reconcileTap(app)
+    }
+
+    /// Slider drags change the volume many times a second, so writes are batched.
+    private func scheduleSave() {
+        pendingSave?.cancel()
+        let save = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.saveNow() }
+        }
+        pendingSave = save
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: save)
+    }
+
+    func saveNow() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        settings.persist()
     }
 
     private func refresh() {

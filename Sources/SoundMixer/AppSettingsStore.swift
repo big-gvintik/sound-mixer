@@ -23,11 +23,16 @@ struct AppSettingsStore {
 
     subscript(appID: String) -> AppSettings? { all[appID] }
 
-    /// Stores the settings, forgetting apps that are back to the defaults.
-    mutating func save(_ settings: AppSettings, for appID: String) {
+    /// Updates the settings in memory, forgetting apps that are back to the defaults.
+    /// Returns whether anything changed; call `persist()` to write them out.
+    mutating func update(_ settings: AppSettings, for appID: String) -> Bool {
         let stored = settings.isDefault ? nil : settings
-        guard all[appID] != stored else { return }
+        guard all[appID] != stored else { return false }
         all[appID] = stored
+        return true
+    }
+
+    func persist() {
         if let data = try? JSONEncoder().encode(all) {
             defaults.set(data, forKey: Self.key)
         }
