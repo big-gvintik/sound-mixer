@@ -29,5 +29,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "dist/SoundMixer-$VERSION-macos-arm64.dmg" \
             "dist/SoundMixer-$VERSION-macos-arm64.zip" \
+            "dist/SoundMixer-$VERSION-macos-arm64.zip.sha256" \
             --title "Sound Mixer $VERSION" \
             --generate-notes

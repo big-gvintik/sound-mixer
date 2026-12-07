@@ -1,13 +1,15 @@
 import AppKit
+import CryptoKit
 import Observation
 
 /// Checks GitHub Releases for a newer build and replaces the running app in place.
 @MainActor
 @Observable
 final class Updater {
-    struct Release: Equatable {
+    struct Release: Equatable, Sendable {
         let version: String
         let archiveURL: URL
+        let checksumURL: URL
         let pageURL: URL
     }
 
@@ -19,6 +21,7 @@ final class Updater {
 
     static let repository = "big-gvintik/sound-mixer"
     private static let checkInterval: TimeInterval = 60 * 60
+    private static let downloadPrefix = "https://github.com/\(repository)/releases/download/"
 
     private(set) var available: Release?
     private(set) var state: State = .idle
@@ -29,6 +32,9 @@ final class Updater {
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
+
+    /// Asset names produced by `scripts/package.sh` and `.github/workflows/release.yml`.
+    static func archiveName(for version: String) -> String { "SoundMixer-\(version)-macos-arm64.zip" }
 
     /// Called every time the popover is opened from the menu bar (throttled to once an hour).
     func checkIfNeeded() {
@@ -48,7 +54,17 @@ final class Updater {
         state = .installing
         Task {
             do {
-                try await Self.download(release)
+                let bundleURL = Bundle.main.bundleURL
+                guard bundleURL.pathExtension == "app",
+                      FileManager.default.isWritableFile(atPath: bundleURL.deletingLastPathComponent().path)
+                else {
+                    // Can't replace ourselves (e.g. running from a read-only location): let the user do it.
+                    NSWorkspace.shared.open(release.pageURL)
+                    throw UpdateError("Opened the download page instead")
+                }
+                let staged = try await Self.downloadAndVerify(release, replacing: bundleURL)
+                try Self.relaunch(installing: staged, over: bundleURL)
+                NSApp.terminate(nil)
             } catch {
                 state = .failed(error.localizedDescription)
             }
@@ -79,12 +95,20 @@ final class Updater {
         else { return }
 
         let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+        let archiveName = Self.archiveName(for: version)
+        func asset(_ name: String) -> URL? {
+            release.assets
+                .first { $0.name == name }
+                .map(\.browser_download_url)
+                .flatMap { $0.absoluteString.hasPrefix(Self.downloadPrefix) ? $0 : nil }
+        }
         guard Self.isVersion(version, newerThan: Self.currentVersion),
               version != dismissedVersion,
-              let asset = release.assets.first(where: { $0.name.hasSuffix(".zip") })
+              let archive = asset(archiveName),
+              let checksum = asset(archiveName + ".sha256")
         else { return }
 
-        available = Release(version: version, archiveURL: asset.browser_download_url, pageURL: release.html_url)
+        available = Release(version: version, archiveURL: archive, checksumURL: checksum, pageURL: release.html_url)
     }
 
     static func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
@@ -102,49 +126,84 @@ final class Updater {
 
     private struct UpdateError: LocalizedError {
         let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
     }
 
-    private static func download(_ release: Release) async throws {
-        let bundleURL = Bundle.main.bundleURL
-        guard bundleURL.pathExtension == "app",
-              FileManager.default.isWritableFile(atPath: bundleURL.deletingLastPathComponent().path)
-        else {
-            // Can't replace ourselves (e.g. running from a read-only location): let the user do it.
-            NSWorkspace.shared.open(release.pageURL)
-            throw UpdateError(errorDescription: "Opened the download page instead")
+    /// Downloads the archive, checks its SHA-256 and code signature, and unpacks it next to the
+    /// installed app (same volume, so the final swap is a cheap rename). Runs off the main actor.
+    private nonisolated static func downloadAndVerify(_ release: Release, replacing bundleURL: URL) async throws -> URL {
+        let checksumText = try await fetch(release.checksumURL, maxBytes: 4096)
+        guard let expected = String(decoding: checksumText, as: UTF8.self)
+            .split(whereSeparator: \.isWhitespace).first.map({ $0.lowercased() }),
+            expected.count == 64
+        else { throw UpdateError("The update has no valid checksum") }
+
+        let archive = try await fetch(release.archiveURL, maxBytes: 200 * 1024 * 1024)
+        let actual = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
+        guard actual == expected else { throw UpdateError("The update failed its checksum") }
+
+        let parent = bundleURL.deletingLastPathComponent()
+        let workDir = parent.appendingPathComponent(".SoundMixerUpdate-\(UUID().uuidString)")
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: workDir, withIntermediateDirectories: true)
+        do {
+            let zip = workDir.appendingPathComponent("update.zip")
+            try archive.write(to: zip)
+            try run("/usr/bin/ditto", ["-x", "-k", zip.path, workDir.path])
+
+            guard let newApp = try fileManager.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.pathExtension == "app" })
+            else { throw UpdateError("The update archive has no app inside") }
+            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
+            guard Bundle(url: newApp)?.bundleIdentifier == Bundle.main.bundleIdentifier else {
+                throw UpdateError("The update is a different app")
+            }
+            return newApp
+        } catch {
+            try? fileManager.removeItem(at: workDir)
+            throw error
         }
+    }
 
-        let (archive, _) = try await URLSession.shared.download(from: release.archiveURL)
-        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("SoundMixerUpdate-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-        try run("/usr/bin/ditto", ["-x", "-k", archive.path, workDir.path])
+    private nonisolated static func fetch(_ url: URL, maxBytes: Int) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, data.count <= maxBytes else {
+            throw UpdateError("Couldn't download the update")
+        }
+        return data
+    }
 
-        guard let newApp = try FileManager.default.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil)
-            .first(where: { $0.pathExtension == "app" })
-        else { throw UpdateError(errorDescription: "The update archive has no app inside") }
-
-        // Wait for this process to quit, swap the bundles, then relaunch.
+    /// Waits for this process to quit, swaps the bundles (keeping the old one until the new one
+    /// is in place), then relaunches.
+    private static func relaunch(installing newApp: URL, over bundleURL: URL) throws {
         let script = """
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        rm -rf "$3" && mv "$2" "$3"
-        xattr -dr com.apple.quarantine "$3" 2>/dev/null
+        backup="$3.old-$$"
+        if mv "$3" "$backup"; then
+          if mv "$2" "$3"; then rm -rf "$backup"; else mv "$backup" "$3"; fi
+        fi
+        rm -rf "$4"
         open "$3"
         """
         let relauncher = Process()
         relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relauncher.arguments = ["-c", script, "sh", String(getpid()), newApp.path, bundleURL.path]
+        relauncher.arguments = [
+            "-c", script, "sh",
+            String(getpid()), newApp.path, bundleURL.path, newApp.deletingLastPathComponent().path,
+        ]
         try relauncher.run()
-        NSApp.terminate(nil)
     }
 
-    private static func run(_ tool: String, _ arguments: [String]) throws {
+    private nonisolated static func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw UpdateError(errorDescription: "\(tool) exited with \(process.terminationStatus)")
+            throw UpdateError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (\(process.terminationStatus))")
         }
     }
 }
