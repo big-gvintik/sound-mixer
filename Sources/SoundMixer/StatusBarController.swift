@@ -59,7 +59,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         statusItem.menu = nil
     }
 
+    /// Writes any batched per-app settings to disk right away.
+    func saveSettings() {
+        audio.saveNow()
+    }
+
     func popoverDidClose(_ notification: Notification) {
         audio.setVisible(false)
+        audio.saveNow()
     }
 }
