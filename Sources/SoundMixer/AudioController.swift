@@ -12,6 +12,8 @@ final class AudioApp: Identifiable {
     /// 0...100, where 100 means "as loud as the output device is set".
     var volume: Double
     var isMuted: Bool
+    /// UID of the device this app plays to, or nil to follow the system output.
+    var outputUID: String?
     /// Current output level in slider units (0...1), already scaled by the volume.
     var level: Double = 0
 
@@ -22,12 +24,13 @@ final class AudioApp: Identifiable {
     @ObservationIgnored var lastTapFailure: (key: String, date: Date)?
     @ObservationIgnored let control: TapControl
 
-    init(identity: AppResolver.Identity, volume: Double, isMuted: Bool) {
+    init(identity: AppResolver.Identity, volume: Double, isMuted: Bool, outputUID: String?) {
         id = identity.id
         name = identity.name
         icon = AppResolver.icon(for: identity)
         self.volume = volume
         self.isMuted = isMuted
+        self.outputUID = outputUID
         control = TapControl(gain: 1)
         control.gain = gain
     }
@@ -35,8 +38,6 @@ final class AudioApp: Identifiable {
     /// Perceptual (squared) curve so the slider feels even across its range.
     var gain: Float { isMuted ? 0 : Float((volume / 100) * (volume / 100)) }
 
-    /// Untouched apps keep their original audio path; only changed ones are re-routed.
-    var needsPlaythrough: Bool { isMuted || volume < 100 }
 }
 
 @MainActor
@@ -44,12 +45,13 @@ final class AudioApp: Identifiable {
 final class AudioController {
     private(set) var apps: [AudioApp] = []
     private(set) var outputName = ""
+    private(set) var outputDevices: [AudioSystem.OutputDevice] = []
     private(set) var tapError: String?
 
     @ObservationIgnored private var outputUID: String?
     @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var identities: [pid_t: AppResolver.Identity] = [:]
-    @ObservationIgnored private var remembered: [String: (volume: Double, muted: Bool)] = [:]
+    @ObservationIgnored private var remembered: [String: (volume: Double, muted: Bool, outputUID: String?)] = [:]
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var isAsleep = false
@@ -112,6 +114,26 @@ final class AudioController {
         apply(app)
     }
 
+    /// Pass nil to follow the system output device again.
+    func setOutput(_ uid: String?, for app: AudioApp) {
+        app.outputUID = uid
+        apply(app)
+    }
+
+    /// Name of the device the app actually plays to.
+    func outputName(for app: AudioApp) -> String {
+        guard let uid = routedUID(for: app) else { return outputName }
+        return outputDevices.first { $0.id == uid }?.name ?? outputName
+    }
+
+    /// The app's chosen device if it is still connected; nil means the system output.
+    func routedUID(for app: AudioApp) -> String? {
+        guard let uid = app.outputUID, uid != outputUID, outputDevices.contains(where: { $0.id == uid }) else {
+            return nil
+        }
+        return uid
+    }
+
     /// Level meters only run while the popover is on screen.
     func setVisible(_ visible: Bool) {
         isVisible = visible
@@ -132,7 +154,7 @@ final class AudioController {
 
     private func apply(_ app: AudioApp) {
         app.control.gain = app.gain
-        remembered[app.id] = (app.volume, app.isMuted)
+        remembered[app.id] = (app.volume, app.isMuted, app.outputUID)
         reconcileTap(app)
     }
 
@@ -140,6 +162,10 @@ final class AudioController {
         let device = AudioSystem.defaultOutputDevice
         let uid = AudioSystem.deviceUID(device)
         outputName = AudioSystem.deviceName(device) ?? ""
+        let devices = AudioSystem.outputDevices
+        if devices != outputDevices {
+            outputDevices = devices
+        }
         // Taps on the old device are swapped out by reconcileTap (new one first), so a muted
         // app never plays unattenuated while the output changes.
         outputUID = uid
@@ -168,7 +194,12 @@ final class AudioController {
                 next.append(app)
             } else if group.active {
                 let saved = remembered[id]
-                next.append(AudioApp(identity: group.identity, volume: saved?.volume ?? 100, isMuted: saved?.muted ?? false))
+                next.append(AudioApp(
+                    identity: group.identity,
+                    volume: saved?.volume ?? 100,
+                    isMuted: saved?.muted ?? false,
+                    outputUID: saved?.outputUID
+                ))
             } else {
                 continue
             }
@@ -190,15 +221,19 @@ final class AudioController {
     }
 
     private func reconcileTap(_ app: AudioApp) {
-        let wanted: ProcessTap.Mode? = app.needsPlaythrough ? .playthrough : (isVisible ? .meter : nil)
-        guard !isAsleep, let outputUID, let wanted, !app.processes.isEmpty else {
+        // Untouched apps keep their original audio path; only changed or re-routed ones are played through.
+        let routed = routedUID(for: app)
+        let needsPlaythrough = app.isMuted || app.volume < 100 || routed != nil
+        let wanted: ProcessTap.Mode? = needsPlaythrough ? .playthrough : (isVisible ? .meter : nil)
+        guard !isAsleep, let defaultUID = outputUID, let wanted, !app.processes.isEmpty else {
             app.tap = nil
             return
         }
-        if let tap = app.tap, tap.mode == wanted, tap.processes == app.processes, tap.outputUID == outputUID {
+        let target = routed ?? defaultUID
+        if let tap = app.tap, tap.mode == wanted, tap.processes == app.processes, tap.outputUID == target {
             return
         }
-        let key = "\(wanted)|\(app.processes)|\(outputUID)"
+        let key = "\(wanted)|\(app.processes)|\(target)"
         if let failure = app.lastTapFailure, failure.key == key,
            Date().timeIntervalSince(failure.date) < Self.tapRetryInterval {
             return
@@ -208,7 +243,7 @@ final class AudioController {
         let previous = app.tap
         if previous?.mode == .playthrough { previous?.silence() }
         do {
-            app.tap = try ProcessTap(processes: app.processes, outputUID: outputUID, mode: wanted, control: app.control)
+            app.tap = try ProcessTap(processes: app.processes, outputUID: target, mode: wanted, control: app.control)
             app.lastTapFailure = nil
             tapError = nil
         } catch {

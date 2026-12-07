@@ -39,6 +39,9 @@ final class TapControl {
 final class ProcessTap {
     enum Mode { case meter, playthrough }
 
+    /// Lets device listings skip the aggregate devices created here.
+    static let aggregateUIDPrefix = "SoundMixerTap-"
+
     let mode: Mode
     let processes: [AudioObjectID]
     let outputUID: String
@@ -82,7 +85,7 @@ final class ProcessTap {
 
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Sound Mixer Tap",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceUIDKey: Self.aggregateUIDPrefix + UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

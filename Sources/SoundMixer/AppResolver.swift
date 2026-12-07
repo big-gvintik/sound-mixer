@@ -20,7 +20,18 @@ enum AppResolver {
         return unsafeBitCast(symbol, to: ResponsiblePIDFunction.self)
     }()
 
+    /// macOS plays alerts and UI sounds through this daemon; show it under a friendly name.
+    private static let systemSoundsIdentity = Identity(
+        id: "system-sound",
+        name: "System sound",
+        bundleURL: URL(fileURLWithPath: "/System/Applications/System Settings.app")
+    )
+
     static func identity(for process: AudioProcessInfo) -> Identity {
+        if process.bundleID?.lowercased().contains("systemsoundserver") == true
+            || processName(process.pid) == "systemsoundserverd" {
+            return systemSoundsIdentity
+        }
         if let app = owningApp(of: process) {
             let id = app.bundleIdentifier ?? "pid:\(app.processIdentifier)"
             let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? id
