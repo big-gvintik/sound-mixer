@@ -49,12 +49,51 @@ final class AudioController {
     @ObservationIgnored private var remembered: [String: (volume: Double, muted: Bool)] = [:]
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
+    @ObservationIgnored private var isAsleep = false
 
     init() {
         refresh()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        observeSystemChanges()
+    }
+
+    /// A muted (playthrough) tap silences the app unless its IO proc keeps running, so every
+    /// tap is rebuilt as soon as the output device changes or disappears, and dropped during sleep.
+    private func observeSystemChanges() {
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            // refresh() rebuilds taps only if the default output device actually changed, so our own
+            // aggregate devices showing up in the device list don't cause a rebuild loop.
+            AudioObjectAddPropertyListenerBlock(.system, &address, .main) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAsleep = true
+                self?.apps.forEach { $0.tap = nil }
+            }
+        }
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isAsleep = false
+                self?.rebuildTaps()
+            }
+        }
+    }
+
+    private func rebuildTaps() {
+        apps.forEach { $0.tap = nil }
+        outputUID = nil
+        refresh()
     }
 
     // MARK: - User actions
@@ -149,7 +188,7 @@ final class AudioController {
 
     private func reconcileTap(_ app: AudioApp) {
         let wanted: ProcessTap.Mode? = app.needsPlaythrough ? .playthrough : (isVisible ? .meter : nil)
-        guard let outputUID, let wanted, !app.processes.isEmpty else {
+        guard !isAsleep, let outputUID, let wanted, !app.processes.isEmpty else {
             app.tap = nil
             return
         }
