@@ -6,6 +6,27 @@ struct MixerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if updater.lastInstallFailed {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                    Text("The last update couldn't be installed.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        updater.dismissInstallFailure()
+                    } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Dismiss")
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
+                .padding([.horizontal, .top], 12)
+            }
+
             if let release = updater.available {
                 UpdateBanner(release: release, updater: updater)
                     .padding([.horizontal, .top], 12)
